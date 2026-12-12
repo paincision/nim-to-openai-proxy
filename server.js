@@ -39,9 +39,6 @@ const nim = axios.create({
   httpsAgent: keepAliveAgent
 });
 
-// Per-attempt timeout before falling back to the next model. Reasoning
-// models get a longer window since thinking delays first-token latency.
-// Check these against your platform's own request duration limit.
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 180000;
 const REASONING_REQUEST_TIMEOUT_MS = Number(process.env.REASONING_REQUEST_TIMEOUT_MS) || 480000;
 const VALIDATION_TIMEOUT_MS = 15000;
@@ -63,43 +60,31 @@ validateConfig();
 
 // ─── Model Mapping ───────────────────────────────────────────────────────
 
-// Aliases are periodically re-checked against NIM's live catalog (see
-// validateModels() and GET /v1/models?live=true). Comments note the prior
-// backend model ID where an entry was swapped out for a dead catalog entry.
 const MODEL_MAPPING = {
-  'gpt-3.5-turbo': 'nvidia/nemotron-3-super-120b-a12b',
+  'gpt-3.5-turbo': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'gpt-4': 'nvidia/nemotron-3-ultra-550b-a55b',
   'gpt-3.5': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
   'gpt-4-turbo': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  'claude-3-opus': 'google/diffusiongemma-26b-a4b-it',
-  'claude-3-sonnet': 'openai/gpt-oss-20b',
-  'gemini-pro': 'nvidia/llama-3.1-nemotron-70b-instruct', 
-  'gemini-turbo': 'nvidia/llama3-chatqa-1.5-70b',
   'gpt-3.5o': 'nvidia/nemotron-3.5-lightning-30b-a3b',
-  'gpt-4-flash': 'deepseek-ai/deepseek-v4.1-flash',
   'gpt-4o': 'stepfun-ai/step-5-preview',
-  'mistral': 'mistralai/mistral-large-2-instruct', 
-  'mistral-turbo': 'nv-mistralai/mistral-nemo-12b-instruct',
-  'mistral-pro': 'mistralai/mistral-7b-instruct-v0.3', 
-  'mistral-fast': 'nvidia/mistral-nemo-minitron-8b-8k-instruct', 
-  'google-light': 'google/gemma-4-31b-it',
-  'google-lightest': 'meta/muse-glimmer-30b',
+  'google-light': 'google/gemma-3-12b-it',
   'google-lighter': 'poolside/laguna-xs-2.1',
   'glm-flash': 'z-ai/glm-5.3-flash',
   'm3.1': 'minimaxai/minimax-m3.1-flash',
   'kimi': 'moonshotai/kimi-k3.1-pro',
-  'mistral-large': 'mistralai/mistral-large-4-1t-a52b', // always the damn comma
+  'mistral-large': 'mistralai/mistral-large-4-1t-a52b',
+  'step-5': 'stepfun-ai/step-5-preview',
+  'inkling': 'thinkingmachines/inkling-2-small'
 };
 
-// Used when an unrecognized alias is requested. Must point at a live model.
-const DEFAULT_MODEL = 'google/diffusiongemma-26b-a4b-it';
+// Live default & fallback chain (all verified in current NIM catalog)
+const DEFAULT_MODEL = 'z-ai/glm-5.3-flash';
 
-// Ordered by observed reliability/speed — an early failing model delays every fallback behind it.
 const FALLBACK_MODELS = [
-  'google/diffusiongemma-26b-a4b-it',
-  'google/gemma-4-31b-it',
-  'mistralai/mistral-nemotron',
-  'nvidia/nemotron-3-super-120b-a12b'
+  'z-ai/glm-5.3-flash',
+  'minimaxai/minimax-m3.1-flash',
+  'mistralai/mistral-large-4-1t-a52b',
+  'stepfun-ai/step-5-preview'
 ];
 
 // ─── Middleware ─────────────────────────────────────────────────────────
@@ -107,7 +92,6 @@ const FALLBACK_MODELS = [
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 
-// Malformed JSON body -> clean OpenAI-style error instead of Express's default HTML error page.
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json({
@@ -169,7 +153,6 @@ app.use((req, res, next) => {
 
 // ─── Validation ─────────────────────────────────────────────────────────
 
-// Shared by startup validateModels() and GET /v1/models?live=true.
 async function fetchLiveModelIds() {
   const response = await nim.get('/models', {
     headers: {
@@ -255,8 +238,7 @@ function safeWrite(res, data) {
 
 // ─── Helper: Fallback Chain ──────────────────────────────────────────────
 
-// Per-model cooldown after a 403/429, in-memory (resets on restart, not shared across instances).
-const modelCooldowns = new Map(); // model -> timestamp (ms) until which to skip it
+const modelCooldowns = new Map();
 
 const RATE_LIMIT_COOLDOWN_MS = Number(process.env.RATE_LIMIT_COOLDOWN_MS) || 30000;
 const ACCESS_DENIED_COOLDOWN_MS = Number(process.env.ACCESS_DENIED_COOLDOWN_MS) || 300000;
@@ -276,7 +258,6 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
     ? REASONING_REQUEST_TIMEOUT_MS
     : REQUEST_TIMEOUT_MS;
 
-  // Skip cooling-down models; fall back to the full list if that empties the chain.
   const activeModels = models.filter(m => !isInCooldown(m));
   const attemptOrder = activeModels.length > 0 ? activeModels : models;
 
@@ -316,17 +297,14 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
         console.log(`[DEBUG] Full upstream error response:`, JSON.stringify(err.response?.data || null));
       }
 
-      // Same key for every attempt: a 401 means every remaining model would fail identically.
       if (status === 401) {
         throw err;
       }
 
-      // 403: likely an access-tier issue, not a dead key — cooldown just this model.
       if (status === 403) {
         setCooldown(model, ACCESS_DENIED_COOLDOWN_MS);
       }
 
-      // 429: rate limited — short cooldown.
       if (status === 429) {
         setCooldown(model, RATE_LIMIT_COOLDOWN_MS);
       }
@@ -338,7 +316,6 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
 
 // ─── Routes ───────────────────────────────────────────────────────────────
 
-// Prevents a bare 403 (from the auth middleware) on root URL hits from a browser.
 app.get('/', (req, res) => {
   res.type('html').send(`<!DOCTYPE html>
 <html lang="en">
@@ -393,13 +370,12 @@ app.get('/v1/models', async (req, res) => {
       data: Object.keys(MODEL_MAPPING).map(id => ({
         id,
         object: 'model',
-        created: Math.floor(Date.now() / 1000), // OpenAI spec expects Unix seconds
+        created: Math.floor(Date.now() / 1000),
         owned_by: 'nim-proxy'
       }))
     });
   }
 
-  // Cross-checks every alias against NIM's live catalog on demand.
   try {
     const availableModels = await fetchLiveModelIds();
     const data = Object.entries(MODEL_MAPPING).map(([id, backend]) => ({
@@ -440,21 +416,26 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     let primaryModel = MODEL_MAPPING[model];
     if (!primaryModel) {
-      console.warn(`[PROXY] Unknown model alias "${model}", falling back to default: ${DEFAULT_MODEL}`);
-      primaryModel = DEFAULT_MODEL;
+      if (typeof model === 'string' && model.includes('/')) {
+        primaryModel = model;
+      } else {
+        console.warn(`[PROXY] Unknown model alias "${model}", falling back to default: ${DEFAULT_MODEL}`);
+        primaryModel = DEFAULT_MODEL;
+      }
     }
 
-    // De-dupe: avoids retrying the same model twice if it's also in FALLBACK_MODELS.
     const modelChain = [...new Set([primaryModel, ...FALLBACK_MODELS])];
 
-    // Forward all client fields except model (replaced per-attempt) and
-    // reasoning_effort (translated per-model by getReasoningPayload).
     const { model: _droppedModel, reasoning_effort: _droppedReasoningEffort, ...forwardedFields } = req.body;
+
+    const effectiveMaxTokens = (typeof max_tokens === 'number' && max_tokens > 0)
+      ? Math.min(max_tokens, MAX_TOKENS_LIMIT)
+      : 4096;
 
     const baseRequest = {
       ...forwardedFields,
       temperature: temperature ?? 0.7,
-      max_tokens: Math.min(max_tokens ?? 2048, MAX_TOKENS_LIMIT),
+      max_tokens: effectiveMaxTokens,
       stream: stream || false
     };
 
@@ -496,8 +477,6 @@ app.post('/v1/chat/completions', async (req, res) => {
       const processLine = (line) => {
         if (!line.startsWith('data: ')) return;
 
-        // Exact match avoids false-positiving on model output that happens
-        // to contain the literal substring "[DONE]".
         if (line.trim() === 'data: [DONE]') {
           if (!doneSent) {
             safeWrite(res, 'data: [DONE]\n\n');
@@ -639,7 +618,6 @@ app.post('/v1/chat/completions', async (req, res) => {
           }
         }
 
-        // Close an inline <thinking> tag left open if the model was cut off mid-reasoning.
         if (SHOW_REASONING && inlineReasoning && reasoningOpen) {
           safeWrite(res, `data: ${JSON.stringify({ choices: [{ delta: { content: '\n</thinking>\n' } }] })}\n\n`);
           reasoningOpen = false;
@@ -684,7 +662,7 @@ app.post('/v1/chat/completions', async (req, res) => {
       const openaiResponse = {
         id: `chatcmpl-${Date.now()}`,
         object: 'chat.completion',
-        model: usedModel, // actual model that answered, may differ from the requested alias
+        model: usedModel,
         created: Math.floor(Date.now() / 1000),
         choices: (response.data.choices || []).map((choice, i) => {
           const normalizedChoice = normalizeNonStreamChoice(choice, usedModel);
@@ -705,7 +683,6 @@ app.post('/v1/chat/completions', async (req, res) => {
               ...(normalizedChoice.message?.tool_calls || []),
               ...recoveredToolCalls
             ];
-            // null content on tool-call turns matches real OpenAI responses
             if (!finalMessage.content || !finalMessage.content.trim()) {
               finalMessage.content = null;
             }
@@ -741,8 +718,6 @@ app.post('/v1/chat/completions', async (req, res) => {
     console.error('[PROXY] NIM response:', error.response?.data);
 
     if (!res.headersSent) {
-      // Express only sets Content-Type if unset; force JSON in case the
-      // streaming branch already set text/event-stream before failing.
       res.set('Content-Type', 'application/json');
       res.status(error.response?.status || 500).json({
         error: {
